@@ -182,3 +182,20 @@ func TestSharedAndRepeatedNames(t *testing.T) {
 		t.Errorf("vars.go after dropping x:\n%s", got)
 	}
 }
+
+func TestEditThroughSymlink(t *testing.T) {
+	dir := setup(t)
+	link := filepath.Join(t.TempDir(), "link.go")
+	if err := os.Symlink(filepath.Join(dir, "geo.go"), link); err != nil {
+		t.Skip("cannot create symlinks: ", err)
+	}
+	if _, errOut, code := gosym(t, "type Meters float32", "replace", link, "Meters"); code != 0 {
+		t.Fatalf("replace: %s", errOut)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link was replaced by a file: %v, %v", fi, err)
+	}
+	if got := read(t, filepath.Join(dir, "geo.go")); !strings.Contains(got, "type Meters float32") {
+		t.Errorf("the linked file was not edited:\n%s", got)
+	}
+}

@@ -416,8 +416,13 @@ func fixImports(file string, src []byte) ([]byte, error) {
 	return out, nil
 }
 
-// writeFile replaces file atomically, keeping its permissions.
+// writeFile replaces file atomically, keeping its permissions. A symbolic
+// link stays one: the file it points to is replaced.
 func writeFile(file string, data []byte) error {
+	file, err := filepath.EvalSymlinks(file)
+	if err != nil {
+		return fmt.Errorf("resolve links: %w", err)
+	}
 	fi, err := os.Stat(file)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", file, err)
