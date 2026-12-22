@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/types/typeutil"
 
 	"github.com/tcw/gostrict/internal/directive"
 )
@@ -30,7 +29,9 @@ this analyzer reports:
     concurrency (os, net, net/http, log, context, sync, math/rand, ...);
   - imports of non-standard packages that are not themselves marked
     //strict:pure (unless listed in -allow);
-  - calls that read the clock or write to stdout (time.Now, fmt.Println, ...);
+  - uses of functions that read the clock, write to stdout or read files
+    (time.Now, fmt.Println, filepath.Glob, template.ParseFiles, ...), called
+    or passed as values, in functions and in package-level initializers;
   - go statements;
   - package-level variables, except error sentinels and blank (_) assertions.
 
@@ -44,19 +45,22 @@ Test files are not checked. Suppress a single finding with
 //nolint:gochecknoglobals // analysis.Analyzer values are package-level by convention; drivers compare them by pointer.
 var Analyzer = newAnalyzer()
 
+// contractPkg is always allowed: contracts panic, but do no I/O.
+const contractPkg = "github.com/tcw/gostrict/contract"
+
 type config struct {
 	allow string // comma-separated import path prefixes treated as pure
 }
 
 func newAnalyzer() *analysis.Analyzer {
-	cfg := &config{allow: "github.com/tcw/gostrict/contract"}
+	cfg := &config{}
 	a := &analysis.Analyzer{
 		Name:       "purity",
 		Doc:        doc,
 		FactTypes:  []analysis.Fact{new(isPure)},
 		ResultType: reflect.TypeFor[*directive.Used](),
 	}
-	a.Flags.StringVar(&cfg.allow, "allow", cfg.allow, "comma-separated import path prefixes to treat as pure (e.g. third-party geometry libraries)")
+	a.Flags.StringVar(&cfg.allow, "allow", cfg.allow, "comma-separated import path prefixes to treat as pure, besides gostrict's contract package (e.g. third-party geometry libraries)")
 	a.Run = func(pass *analysis.Pass) (any, error) { return run(pass, cfg) }
 	return a
 }
@@ -95,23 +99,50 @@ func forbiddenStd() []forbidden {
 		{"runtime", true, "runtime introspection"},
 		{"unsafe", true, "unchecked memory access"},
 		{"plugin", true, "dynamic loading"},
+		{"go/build", false, "reads the file system and environment"},
 		{"expvar", true, "global mutable state"},
 	}
 }
 
-// forbiddenCalls maps package path and function name to the reason it is
-// impure.
+// forbiddenCalls maps package path and function name (Type.Method for
+// methods) to the reason it is impure.
 func forbiddenCalls() map[string]map[string]string {
 	clock := "reads the clock; take the time as a parameter"
 	timer := "depends on wall-clock time; schedule work in the shell"
 	stdout := "writes to stdout; return values (or take an io.Writer) instead"
 	stdin := "reads stdin; take the input as a parameter"
+	files := "reads the file system; read the files in the shell and pass the data in"
+	network := "does network I/O; move it to the shell"
+	templates := map[string]string{
+		"ParseFiles": files, "ParseGlob": files,
+		"Template.ParseFiles": files, "Template.ParseGlob": files,
+	}
 	return map[string]map[string]string{
 		"time": {
 			"Now": clock, "Since": clock, "Until": clock,
 			"Sleep": timer, "After": timer, "AfterFunc": timer, "Tick": timer,
-			"NewTimer": timer, "NewTicker": timer,
+			"NewTimer": timer, "NewTicker": timer, "LoadLocation": files,
 		},
+		"path/filepath": {
+			"Abs": "reads the working directory; pass absolute paths in", "EvalSymlinks": files,
+			"Glob": files, "Walk": files, "WalkDir": files,
+		},
+		"text/template":   templates,
+		"html/template":   templates,
+		"go/parser":       {"ParseDir": files},
+		"archive/zip":     {"OpenReader": files},
+		"debug/buildinfo": {"ReadFile": files},
+		"debug/elf":       {"Open": files},
+		"debug/macho":     {"Open": files, "OpenFat": files},
+		"debug/pe":        {"Open": files},
+		"debug/plan9obj":  {"Open": files},
+		"mime":            {"TypeByExtension": files, "ExtensionsByType": files},
+		"crypto/x509":     {"SystemCertPool": files},
+		"crypto/tls": {
+			"LoadX509KeyPair": files, "Dial": network, "DialWithDialer": network,
+			"Listen": network, "Dialer.Dial": network, "Dialer.DialContext": network,
+		},
+		"hash/maphash": {"MakeSeed": "is random; take the seed as a parameter"},
 		"fmt": {
 			"Print": stdout, "Printf": stdout, "Println": stdout,
 			"Scan": stdin, "Scanf": stdin, "Scanln": stdin,
@@ -132,7 +163,7 @@ func run(pass *analysis.Pass, cfg *config) (any, error) {
 		return used, nil
 	}
 	pass.ExportPackageFact(new(isPure))
-	c := &checker{pass: pass, used: used, calls: forbiddenCalls()}
+	c := &checker{pass: pass, used: used, allow: []string{contractPkg}, calls: forbiddenCalls()}
 	for _, p := range strings.Split(cfg.allow, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			c.allow = append(c.allow, p)
@@ -213,6 +244,9 @@ func isStd(path string) bool {
 }
 
 func (c *checker) globalVar(gd *ast.GenDecl, vs *ast.ValueSpec) {
+	for _, v := range vs.Values {
+		c.uses(v, c.reporter("package-level var "+vs.Names[0].Name, gd.Doc, vs.Doc, vs.Comment))
+	}
 	for _, id := range vs.Names {
 		if id.Name == "_" {
 			continue
@@ -234,43 +268,78 @@ func isErrorType(t types.Type) bool {
 }
 
 func (c *checker) funcDecl(fd *ast.FuncDecl) {
-	if fd.Body == nil {
-		return
+	if fd.Body != nil {
+		c.uses(fd.Body, c.reporter(fd.Name.Name, fd.Doc))
 	}
-	suppressed := false
-	report := func(n ast.Node, format string, args ...any) {
-		if suppressed {
-			return
+}
+
+type reportFunc func(n ast.Node, format string, args ...any)
+
+// reporter returns a function that reports findings in the declaration
+// called name, unless one of docs suppresses them.
+func (c *checker) reporter(name string, docs ...*ast.CommentGroup) reportFunc {
+	return func(n ast.Node, format string, args ...any) {
+		if !c.used.Suppressed(c.pass, "purity", docs...) {
+			c.pass.ReportRangef(n, "package %s is //strict:pure but %s %s", c.pass.Pkg.Name(), name, fmt.Sprintf(format, args...))
 		}
-		if c.used.Suppressed(c.pass, "purity", fd.Doc) {
-			suppressed = true
-			return
-		}
-		c.pass.ReportRangef(n, "package %s is //strict:pure but %s %s", c.pass.Pkg.Name(), fd.Name.Name, fmt.Sprintf(format, args...))
 	}
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
+}
+
+// uses reports go statements and uses of forbidden functions under root,
+// whether they are called or used as values (f := time.Now).
+func (c *checker) uses(root ast.Node, report reportFunc) {
+	called := map[*ast.Ident]bool{}
+	ast.Inspect(root, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.GoStmt:
 			report(n, "starts a goroutine; concurrency belongs in the shell, keep the core sequential")
 		case *ast.CallExpr:
-			c.call(n, report)
+			switch fun := ast.Unparen(n.Fun).(type) {
+			case *ast.Ident:
+				called[fun] = true
+			case *ast.SelectorExpr:
+				called[fun.Sel] = true
+			}
+		case *ast.Ident:
+			verb := "uses"
+			if called[n] {
+				verb = "calls"
+			}
+			c.ident(n, verb, report)
 		}
 		return true
 	})
 }
 
-func (c *checker) call(call *ast.CallExpr, report func(ast.Node, string, ...any)) {
-	switch obj := typeutil.Callee(c.pass.TypesInfo, call).(type) {
+func (c *checker) ident(id *ast.Ident, verb string, report reportFunc) {
+	switch obj := c.pass.TypesInfo.Uses[id].(type) {
 	case *types.Builtin:
 		if obj.Name() == "print" || obj.Name() == "println" {
-			report(call, "calls %s, which writes to stderr; return values instead", obj.Name())
+			report(id, "calls %s, which writes to stderr; return values instead", obj.Name())
 		}
 	case *types.Func:
 		if obj.Pkg() == nil {
 			return
 		}
-		if why, ok := c.calls[obj.Pkg().Path()][obj.Name()]; ok {
-			report(call, "calls %s.%s, which %s", obj.Pkg().Name(), obj.Name(), why)
+		if why, ok := c.calls[obj.Pkg().Path()][funcKey(obj)]; ok {
+			report(id, "%s %s.%s, which %s", verb, obj.Pkg().Name(), funcKey(obj), why)
 		}
 	}
+}
+
+// funcKey returns the name of a function, or Type.Method for a method, so
+// that time.Time.After is not taken for time.After.
+func funcKey(fn *types.Func) string {
+	recv := fn.Signature().Recv()
+	if recv == nil {
+		return fn.Name()
+	}
+	t := types.Unalias(recv.Type())
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	if named, ok := t.(*types.Named); ok {
+		return named.Obj().Name() + "." + fn.Name()
+	}
+	return "?." + fn.Name() // a method of an unnamed interface
 }

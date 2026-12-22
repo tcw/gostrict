@@ -29,9 +29,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/tools/go/analysis"
@@ -128,7 +130,12 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "strictcheck:", err)
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout)
+	// An interrupt cancels the running commands; a second one ends
+	// strictcheck itself at once.
+	sig, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(sig, stop)
+	ctx, cancel := context.WithTimeout(sig, opts.timeout)
 	defer cancel()
 	rep := check(ctx, opts)
 	finalize(rep, opts.max)
@@ -201,6 +208,11 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		return opts, fmt.Errorf("-coverage must be warn or fail, not %q", opts.coverage)
 	}
 	opts.patterns = fs.Args()
+	for _, p := range opts.patterns {
+		if strings.HasPrefix(p, "-") {
+			return opts, fmt.Errorf("flag %s comes after a package; flags go before the packages", p)
+		}
+	}
 	if len(opts.patterns) == 0 {
 		opts.patterns = []string{"./..."}
 	}

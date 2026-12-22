@@ -200,3 +200,73 @@ func TestNames(t *testing.T) {
 		t.Errorf("Names = %v", got)
 	}
 }
+
+const consts = `package p
+
+type Color int
+
+const (
+	Red Color = iota
+	Green
+	Blue
+)
+
+const (
+	Low  = 1
+	Same
+	Also
+	High = 9
+)
+
+var x, y = 1, 2
+
+func init() { println(1) }
+
+func init() { println(2) }
+`
+
+func TestDeleteRefusesSideEffects(t *testing.T) {
+	for name, want := range map[string]string{
+		"Red":   "change the constants after it", // Green and Blue repeat its expression
+		"Green": "change the constants after it", // Blue would become 1
+		"Low":   "change the constants after it", // Same and Also repeat its expression
+		"x":     "declared together",
+	} {
+		if _, err := Delete([]byte(consts), name); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Delete(%s): err = %v, want %q", name, err, want)
+		}
+	}
+	for _, name := range []string{"Blue", "Same", "Also", "High"} {
+		if _, err := Delete([]byte(consts), name); err != nil {
+			t.Errorf("Delete(%s) changes nothing else, but: %v", name, err)
+		}
+	}
+}
+
+func TestReplaceRefusesSideEffects(t *testing.T) {
+	if _, err := Replace([]byte(consts), "Green", []byte("const Green Color = 10"), false); err == nil || !strings.Contains(err.Error(), "constants after Green") {
+		t.Errorf("Blue would become 10: err = %v", err)
+	}
+	if _, err := Replace([]byte(consts), "Blue", []byte("const Blue Color = 10"), false); err != nil {
+		t.Errorf("replacing the last constant: %v", err)
+	}
+	if _, err := Replace([]byte(consts), "x", []byte("var x = 5"), false); err == nil || !strings.Contains(err.Error(), "together with y") {
+		t.Errorf("y would be removed: err = %v", err)
+	}
+	if _, err := Replace([]byte(consts), "x", []byte("var x, y = 5, 6"), false); err != nil {
+		t.Errorf("replacing both names: %v", err)
+	}
+	if _, err := Replace([]byte(consts), "x", []byte("var y = 2"), true); err != nil {
+		t.Errorf("dropping a name with rename: %v", err)
+	}
+}
+
+func TestAmbiguousName(t *testing.T) {
+	_, err := Find([]byte(consts), "init")
+	if !errors.Is(err, ErrAmbiguous) || !strings.Contains(err.Error(), "lines 20, 22") {
+		t.Errorf("Find(init): err = %v, want ErrAmbiguous naming both lines", err)
+	}
+	if _, err := Delete([]byte(consts), "init"); !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("Delete(init): err = %v, want ErrAmbiguous", err)
+	}
+}

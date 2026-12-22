@@ -55,6 +55,10 @@ func TestUsageErrors(t *testing.T) {
 	if code := realMain([]string{"-format", "xml"}, &out, &errOut); code != 2 {
 		t.Errorf("bad format: code = %d, want 2", code)
 	}
+	errOut.Reset()
+	if code := realMain([]string{"./...", "-steps", "compile"}, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "flags go before the packages") {
+		t.Errorf("flag after a package: code = %d, want 2; stderr %q", code, errOut.String())
+	}
 }
 
 func TestAnalyzerFlagsArePassedThrough(t *testing.T) {

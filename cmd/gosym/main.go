@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -191,7 +192,11 @@ func (c cli) replace(args []string) error {
 		return err
 	}
 	if *rename {
-		if err := checkNewNames(file, snippet, symedit.NormalizeName(pos[1])); err != nil {
+		replaced, err := symedit.SpecNames(src, pos[1])
+		if err != nil {
+			return fmt.Errorf("%s: %w", file, err)
+		}
+		if err := checkNewNames(file, snippet, replaced); err != nil {
 			return err
 		}
 	}
@@ -218,7 +223,7 @@ func (c cli) add(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkNewNames(file, snippet, ""); err != nil {
+	if err := checkNewNames(file, snippet, nil); err != nil {
 		return err
 	}
 	src, err := os.ReadFile(file)
@@ -296,8 +301,8 @@ func (c cli) save(file string, out []byte, verb string, snippet []byte) error {
 }
 
 // checkNewNames refuses names that another file of the same package
-// already declares. except is a name being replaced.
-func checkNewNames(file string, snippet []byte, except string) error {
+// already declares. except holds the names being replaced.
+func checkNewNames(file string, snippet []byte, except []string) error {
 	names, err := symedit.Names(snippet)
 	if err != nil {
 		return fmt.Errorf("new source: %w", err)
@@ -320,7 +325,7 @@ func checkNewNames(file string, snippet []byte, except string) error {
 		}
 		for _, d := range decls {
 			for _, n := range names {
-				if d.Name == n && n != except {
+				if d.Name == n && !slices.Contains(except, n) {
 					return fmt.Errorf("%s is already declared in %s:%d", n, f, d.Line)
 				}
 			}
@@ -386,7 +391,7 @@ func resolve(t target) (string, []byte, error) {
 		}
 		if _, err := symedit.Find(src, name); err == nil {
 			hits = append(hits, hit{file: f, src: src})
-		} else if !errors.Is(err, symedit.ErrNotFound) && len(files) == 1 {
+		} else if errors.Is(err, symedit.ErrAmbiguous) || (!errors.Is(err, symedit.ErrNotFound) && len(files) == 1) {
 			return "", nil, fmt.Errorf("%s: %w", f, err)
 		}
 	}
@@ -411,8 +416,13 @@ func fixImports(file string, src []byte) ([]byte, error) {
 	return out, nil
 }
 
-// writeFile replaces file atomically, keeping its permissions.
+// writeFile replaces file atomically, keeping its permissions. A symbolic
+// link stays one: the file it points to is replaced.
 func writeFile(file string, data []byte) error {
+	file, err := filepath.EvalSymlinks(file)
+	if err != nil {
+		return fmt.Errorf("resolve links: %w", err)
+	}
 	fi, err := os.Stat(file)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", file, err)

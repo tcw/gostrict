@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -51,11 +52,17 @@ type testEvent struct {
 	Package string
 	Test    string
 	Output  string
+
+	ImportPath  string // the build a build-output event belongs to
+	FailedBuild string // on fail: the ImportPath of the build that failed
 }
 
 var (
 	// "    foo_test.go:12: message", as printed by t.Errorf and friends.
 	testLogPos = regexp.MustCompile(`^\s+([^\s:]+\.go):(\d+): `)
+	// "./foo_test.go:12:3: message" or "vet: ./foo.go:12:3: message", as
+	// printed by the compiler and vet, relative to where go test ran.
+	buildPos = regexp.MustCompile(`^(?:vet: )?([^\s:]+\.go):(\d+):`)
 	// any absolute path to a .go file with a line number, e.g. in panics.
 	absGoPos = regexp.MustCompile(`(/[^\s:]+\.go):(\d+)`)
 )
@@ -69,6 +76,7 @@ func parseTestEvents(r io.Reader, dirs map[string]string, root rootDir) ([]Diagn
 	output := map[testKey][]string{}
 	var failed []testKey
 	failedPkg := map[string]bool{}
+	builds := map[string][]string{} // build output by ImportPath
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
 	for sc.Scan() {
@@ -84,7 +92,14 @@ func parseTestEvents(r io.Reader, dirs map[string]string, root rootDir) ([]Diagn
 		switch ev.Action {
 		case "output":
 			output[k] = append(output[k], strings.TrimRight(ev.Output, "\n"))
+		case "build-output":
+			if !strings.HasPrefix(ev.Output, "# ") { // names the package, as the finding does
+				builds[ev.ImportPath] = append(builds[ev.ImportPath], strings.TrimRight(ev.Output, "\n"))
+			}
 		case "fail":
+			if ev.FailedBuild != "" {
+				output[k] = append(slices.Clone(builds[ev.FailedBuild]), output[k]...)
+			}
 			if ev.Test != "" {
 				failed = append(failed, k)
 				failedPkg[ev.Package] = true
@@ -193,7 +208,8 @@ func isFrameFile(l string) bool {
 }
 
 // locate finds the most useful source position in test output, preferring
-// a t.Errorf-style log line from a file in the package, then a frame in a
+// a t.Errorf-style log line from a file in the package, then a compiler or
+// vet error, then a frame in a
 // _test.go file under root, then any position under root. The package
 // check skips lines the testing package logs about itself, such as
 // "testing.go:1867: race detected during execution of test".
@@ -201,6 +217,19 @@ func locate(lines []string, pkgDir string, root rootDir) (string, int) {
 	for _, l := range lines {
 		if m := testLogPos.FindStringSubmatch(l); m != nil && pkgDir != "" {
 			file := filepath.Join(pkgDir, m[1])
+			if _, err := os.Stat(file); err != nil {
+				continue
+			}
+			n, _ := strconv.Atoi(m[2])
+			return file, n
+		}
+	}
+	for _, l := range lines {
+		if m := buildPos.FindStringSubmatch(l); m != nil {
+			file := filepath.Join(string(root), m[1])
+			if filepath.IsAbs(m[1]) {
+				file = m[1]
+			}
 			if _, err := os.Stat(file); err != nil {
 				continue
 			}

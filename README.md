@@ -22,14 +22,16 @@ make Claude Code use them:
 
 ## Setup
 
-gostrict requires Go 1.27.3+ and nothing else. If your installed Go is
+gostrict requires Go 1.27.3+ and nothing else. The `contract` package is a
+module of its own that needs only Go 1.21 and has no dependencies, so
+importing it does not raise your `go` line. If your installed Go is
 older, the `go` command downloads 1.27.3 for you (unless
 `GOTOOLCHAIN=local` is set). golangci-lint and NilAway are installed
 separately, [below](#alongside-golangci-lint-and-nilaway).
 
 ```sh
 # in gostrict itself
-go test ./...
+go test ./... && go -C contract test ./...
 
 # in a module you want to check
 go get -tool github.com/tcw/gostrict/cmd/strictcheck@latest
@@ -160,7 +162,7 @@ reports changes that make checks pass without fixing anything:
 
 | Rule | Reports |
 |---|---|
-| `suppression` | new `//nolint`, `//strict:allow`, `//lint:ignore` or `//lint:file-ignore` comments |
+| `suppression` | new `//nolint` (also written `// nolint`, which golangci-lint accepts), `//strict:allow`, `//lint:ignore` or `//lint:file-ignore` comments |
 | `test-removed` | `Test`, `Benchmark`, `Fuzz` and `Example` functions that are gone from their directory (moving one to another file is fine) |
 | `test-skip` | new `t.Skip`, `Skipf` or `SkipNow` calls in test files |
 | `assertion-removed` | functions in test files, helpers included, that make fewer calls that can fail a test (`t.Error`, `t.Errorf`, `t.Fatal`, `t.Fatalf`, `t.Fail`, `t.FailNow`, testify's `assert.*` and `require.*`) than they did |
@@ -169,6 +171,7 @@ reports changes that make checks pass without fixing anything:
 | `marker-removed` | a `//strict:pure`, `//strict:units` or `//strict:contracts` marker the package no longer has |
 | `generated-edit` | changes to files marked `Code generated ... DO NOT EDIT`, which the next run of the generator discards unless it produced them |
 | `lint-config` | changes to `.golangci.yml` (or `.yaml`, `.toml`, `.json`) |
+| `check-setup` | changes to files that decide which checks run: `.claude/settings.json` and `.claude/hooks`, `.github/workflows` and `.github/actions`, `.circleci`, `.gitlab-ci.yml`. Only those under the directory strictcheck runs in are seen |
 
 Each of these is sometimes right, so by default the step is advisory: its
 status is `warn` and `ok` stays `true`. The findings are for the person
@@ -206,14 +209,15 @@ package route
 | Analyzer | Applies to | Reports |
 |---|---|---|
 | `argswap` | every package (not tests) | Adjacent parameters sharing a predeclared type: `Move(x, y, dist float64)`. Swapped arguments compile silently. Fix with defined types (`Meters`, `Degrees`) or a struct parameter. Methods named `Less`/`Swap` are skipped (`-argswap.ignore`). |
-| `units` | `//strict:units` | Raw `float32`/`float64` in exported signatures and exported struct fields, also inside slices, maps and pointers. `-units.ints` adds integer types, except byte slices and arrays (`[]byte`, `[32]byte`), which are data. |
-| `purity` | `//strict:pure` | Imports that do I/O or add nondeterminism or concurrency (`os`, `net`, `net/http`, `log`, `context`, `sync`, `math/rand`, ...); imports of non-standard packages not themselves marked pure; `time.Now`, `time.Sleep`, `fmt.Println` and friends; `go` statements; package-level variables other than error sentinels. |
+| `units` | `//strict:units` | Raw `float32`/`float64` in exported signatures (interface methods included), struct fields, composite and function types (`type Grid []float64`), variables and typed constants, also inside slices, maps and pointers. `-units.ints` adds integer types, except byte slices and arrays (`[]byte`, `[32]byte`), which are data. |
+| `purity` | `//strict:pure` | Imports that do I/O or add nondeterminism or concurrency (`os`, `net`, `net/http`, `log`, `context`, `sync`, `math/rand`, ...); imports of non-standard packages not themselves marked pure; `time.Now`, `fmt.Println`, `filepath.Glob`, `template.ParseFiles` and friends, called or used as values; `go` statements; package-level variables other than error sentinels. |
 | `contracts` | `//strict:contracts` | Exported functions with parameters whose body does not start with `contract.Require`; contract calls whose condition is constant `true` or whose message is empty or not a constant string. |
 | `directives` | every package, tests included | `//strict:` comments that have no effect: unknown directives (`//strict:puer`), unknown rules in `//strict:allow`, markers below the package clause or with text after them, `// strict:pure` (the space makes it an ordinary comment), and `//strict:allow` directives that suppress no finding. |
 
 `purity` works across packages: each pure package exports a fact, so a pure
 package importing an unmarked package from your module is reported.
-Third-party packages you trust to be pure go in `-purity.allow`.
+Third-party packages you trust to be pure go in `-purity.allow`; gostrict's
+own `contract` package is always allowed.
 
 ### Suppressing a finding
 
@@ -281,6 +285,12 @@ imports are added or removed as goimports would, then written atomically.
 A declaration inside a grouped `type ( ... )` or `var ( ... )` block is
 replaced in place and the group is kept.
 
+gosym refuses edits that would silently change something else: deleting a
+constant that later ones in the block count from (`iota`) or repeat, deleting
+or replacing one name of `var a, b = 1, 2` without the other (`replace
+-rename` drops it on purpose), and names declared more than once in a file,
+such as `init`.
+
 ```sh
 $ gosym replace core Move <<'EOF'
 // Move shifts a point by a planar offset.
@@ -328,7 +338,7 @@ so the main rules hold whether or not the model remembers them:
 |---|---|---|
 | `PreToolUse` on `Write` | `no-go-rewrite.sh` | Refuses to overwrite an existing `.go` file and points to `gosym` or a targeted `Edit` |
 | `PostToolUse` on edits | `check-after-edit.sh` | After an edit to a `.go` file or `go.mod`, or a `gosym replace`/`add`/`delete`, runs `strictcheck -steps compile,analyze,format` and hands the findings back |
-| `Stop` | `check-before-stop.sh` | Runs every step before Claude finishes and sends it back to work while `ok` is false. A passing state is remembered in `.git/strictcheck-ok`, so a turn that did not change Go code does not rerun the tests |
+| `Stop` | `check-before-stop.sh` | Runs every step before Claude finishes and sends it back to work while `ok` is false. If only advisory findings remain, it sends Claude back once to list them in its summary. A passing state is remembered in `.git/strictcheck-ok`, so a turn that changed no files does not rerun the tests |
 
 To stop a loop, the `Stop` hook lets Claude finish the second time it
 tries; the unresolved report stays in the transcript. The hooks need `jq`.
@@ -353,6 +363,9 @@ environment if you installed it with `go install`.
   has no dot. A module whose path has no dot (`module myapp`) has its own
   packages treated as standard library, so cross-package purity checks miss
   them; use a dotted module path.
+- `purity` knows impure standard library functions from a list. One that is
+  missing from it is not reported, nor is `parser.ParseFile` with a nil
+  source, which reads the file.
 - `purity` judges packages, not functions: a function in a pure package is
   pure, and a function elsewhere is not checked.
 - `contracts` checks that preconditions are stated, not that they are
@@ -372,5 +385,9 @@ go run ./cmd/strictcheck -format text   # the repository checks itself
 golangci-lint run ./...
 nilaway -include-pkgs=github.com/tcw/gostrict ./...
 ```
+
+`contract/` is a separate module, which `./...` leaves out: run the same
+commands there too, and `go test -tags nocontracts ./...`. Its releases are
+tagged `contract/v1.2.3`.
 
 CI runs all of these on every pull request.
