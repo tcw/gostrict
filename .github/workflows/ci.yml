@@ -12,7 +12,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      # Full history: strictcheck's review and coverage steps compare with
+      # the merge base of main.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v6
         with:
@@ -28,16 +32,34 @@ jobs:
           fi
 
       - name: go mod tidy
-        run: go mod tidy -diff
+        run: |
+          go mod tidy -diff
+          go -C contract mod tidy -diff
 
       - name: go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go -C contract vet ./...
 
       - name: go test
         run: go test -race ./...
 
+      # contract is a module of its own that supports older Go versions, so
+      # it is also tested with the oldest one its go.mod allows.
+      - name: go test contract
+        working-directory: contract
+        run: |
+          go test -race ./...
+          go test -tags nocontracts ./...
+          GOTOOLCHAIN=go1.21.0 go test ./...
+
+      # review and coverage findings are advisory: they show in the log and
+      # do not fail the job.
       - name: strictcheck (the repository checks itself)
-        run: go run ./cmd/strictcheck -format text -steps compile,analyze
+        run: |
+          go build -o "$RUNNER_TEMP/strictcheck" ./cmd/strictcheck
+          "$RUNNER_TEMP/strictcheck" -format text
+          "$RUNNER_TEMP/strictcheck" -C contract -format text
 
       # Built with the Go from go.mod: golangci-lint and NilAway refuse
       # modules newer than the Go that built them.
@@ -45,8 +67,10 @@ jobs:
         run: |
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
           golangci-lint run ./...
+          (cd contract && golangci-lint run ./...)
 
       - name: NilAway
         run: |
           go install go.uber.org/nilaway/cmd/nilaway@v0.0.0-20260918162853-acb8859b9031
           nilaway -include-pkgs=github.com/tcw/gostrict ./...
+          (cd contract && nilaway -include-pkgs=github.com/tcw/gostrict ./...)
