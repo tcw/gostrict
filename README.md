@@ -22,14 +22,16 @@ make Claude Code use them:
 
 ## Setup
 
-gostrict requires Go 1.27.3+ and nothing else. If your installed Go is
+gostrict requires Go 1.27.3+ and nothing else. The `contract` package is a
+module of its own that needs only Go 1.21 and has no dependencies, so
+importing it does not raise your `go` line. If your installed Go is
 older, the `go` command downloads 1.27.3 for you (unless
 `GOTOOLCHAIN=local` is set). golangci-lint and NilAway are installed
 separately, [below](#alongside-golangci-lint-and-nilaway).
 
 ```sh
 # in gostrict itself
-go test ./...
+go test ./... && go -C contract test ./...
 
 # in a module you want to check
 go get -tool github.com/tcw/gostrict/cmd/strictcheck@latest
@@ -169,6 +171,7 @@ reports changes that make checks pass without fixing anything:
 | `marker-removed` | a `//strict:pure`, `//strict:units` or `//strict:contracts` marker the package no longer has |
 | `generated-edit` | changes to files marked `Code generated ... DO NOT EDIT`, which the next run of the generator discards unless it produced them |
 | `lint-config` | changes to `.golangci.yml` (or `.yaml`, `.toml`, `.json`) |
+| `check-setup` | changes to files that decide which checks run: `.claude/settings.json` and `.claude/hooks`, `.github/workflows` and `.github/actions`, `.circleci`, `.gitlab-ci.yml`. Only those under the directory strictcheck runs in are seen |
 
 Each of these is sometimes right, so by default the step is advisory: its
 status is `warn` and `ok` stays `true`. The findings are for the person
@@ -382,5 +385,9 @@ go run ./cmd/strictcheck -format text   # the repository checks itself
 golangci-lint run ./...
 nilaway -include-pkgs=github.com/tcw/gostrict ./...
 ```
+
+`contract/` is a separate module, which `./...` leaves out: run the same
+commands there too, and `go test -tags nocontracts ./...`. Its releases are
+tagged `contract/v1.2.3`.
 
 CI runs all of these on every pull request.
