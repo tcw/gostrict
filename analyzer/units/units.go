@@ -19,9 +19,11 @@ In a package whose file header contains the line
 
 	//strict:units
 
-every exported function, method and struct field must use defined types
-(type Meters float64, type Degrees float64) instead of raw float32/float64,
-including inside slices, arrays, maps and pointers. The compiler then rejects
+every exported function, method (interface methods included), struct field,
+composite or function type, variable and typed constant must use defined
+types (type Meters float64, type Degrees float64) instead of raw
+float32/float64, including inside slices, arrays, maps, channels, pointers
+and function types. The compiler then rejects
 code that passes degrees where meters are expected.
 
 With -ints, raw integer types are reported as well, except byte slices and
@@ -60,7 +62,7 @@ func run(pass *analysis.Pass, cfg *config) (any, error) {
 			case *ast.FuncDecl:
 				checkFunc(pass, cfg, used, d)
 			case *ast.GenDecl:
-				checkTypes(pass, cfg, used, d)
+				checkGenDecl(pass, cfg, used, d)
 			}
 		}
 	}
@@ -71,37 +73,55 @@ func checkFunc(pass *analysis.Pass, cfg *config, used *directive.Used, fd *ast.F
 	if !fd.Name.IsExported() || (fd.Recv != nil && !exportedRecv(fd.Recv)) {
 		return
 	}
+	checkSignature(pass, cfg, used, fd.Type, fd.Name.Name, fd.Doc)
+}
+
+// checkSignature reports raw types in the parameters and results of the
+// exported function or interface method called name.
+func checkSignature(pass *analysis.Pass, cfg *config, used *directive.Used, ft *ast.FuncType, name string, docs ...*ast.CommentGroup) {
 	check := func(fl *ast.FieldList, what string) {
 		if fl == nil {
 			return
 		}
 		for _, field := range fl.List {
-			t := pass.TypesInfo.TypeOf(field.Type)
-			if raw := rawUnit(t, cfg.ints); raw != "" {
-				if used.Suppressed(pass, "units", fd.Doc) {
+			if raw := rawUnit(pass.TypesInfo.TypeOf(field.Type), cfg.ints); raw != "" {
+				if used.Suppressed(pass, "units", docs...) {
 					return
 				}
-				pass.ReportRangef(field.Type,
-					"%s of exported %s uses raw %s; declare a unit type (e.g. type Meters float64) so the compiler catches unit mix-ups, or add //strict:allow units <reason>",
-					what, fd.Name.Name, raw)
+				report(pass, field.Type, what+" of exported "+name, raw)
 			}
 		}
 	}
-	check(fd.Type.Params, "parameter")
-	check(fd.Type.Results, "result")
+	check(ft.Params, "parameter")
+	check(ft.Results, "result")
 }
 
-func checkTypes(pass *analysis.Pass, cfg *config, used *directive.Used, gd *ast.GenDecl) {
+// report reports raw type raw in what.
+//
+//strict:allow argswap a mix-up would show in the first message printed
+func report(pass *analysis.Pass, n ast.Node, what, raw string) {
+	pass.ReportRangef(n,
+		"%s uses raw %s; declare a unit type (e.g. type Meters float64) so the compiler catches unit mix-ups, or add //strict:allow units <reason>",
+		what, raw)
+}
+
+func checkGenDecl(pass *analysis.Pass, cfg *config, used *directive.Used, gd *ast.GenDecl) {
 	for _, spec := range gd.Specs {
-		ts, ok := spec.(*ast.TypeSpec)
-		if !ok || !ts.Name.IsExported() {
-			continue
+		switch spec := spec.(type) {
+		case *ast.TypeSpec:
+			if spec.Name.IsExported() {
+				checkType(pass, cfg, used, gd, spec)
+			}
+		case *ast.ValueSpec:
+			checkValues(pass, cfg, used, gd, spec)
 		}
-		st, ok := ts.Type.(*ast.StructType)
-		if !ok {
-			continue
-		}
-		for _, field := range st.Fields.List {
+	}
+}
+
+func checkType(pass *analysis.Pass, cfg *config, used *directive.Used, gd *ast.GenDecl, ts *ast.TypeSpec) {
+	switch t := ts.Type.(type) {
+	case *ast.StructType:
+		for _, field := range t.Fields.List {
 			if !anyExported(field.Names) {
 				continue
 			}
@@ -109,9 +129,38 @@ func checkTypes(pass *analysis.Pass, cfg *config, used *directive.Used, gd *ast.
 			if raw == "" || used.Suppressed(pass, "units", gd.Doc, ts.Doc, field.Doc, field.Comment) {
 				continue
 			}
-			pass.ReportRangef(field.Type,
-				"field %s.%s uses raw %s; declare a unit type (e.g. type Meters float64) so the compiler catches unit mix-ups, or add //strict:allow units <reason>",
-				ts.Name.Name, field.Names[0].Name, raw)
+			report(pass, field.Type, "field "+ts.Name.Name+"."+field.Names[0].Name, raw)
+		}
+	case *ast.InterfaceType:
+		for _, m := range t.Methods.List {
+			if ft, ok := m.Type.(*ast.FuncType); ok && anyExported(m.Names) {
+				checkSignature(pass, cfg, used, ft, ts.Name.Name+"."+m.Names[0].Name, gd.Doc, ts.Doc, m.Doc, m.Comment)
+			}
+		}
+	default:
+		typ := pass.TypesInfo.TypeOf(ts.Type)
+		if _, ok := types.Unalias(typ).(*types.Basic); ok {
+			return // type Meters float64 is the remedy
+		}
+		if raw := rawUnit(typ, cfg.ints); raw != "" && !used.Suppressed(pass, "units", gd.Doc, ts.Doc, ts.Comment) {
+			report(pass, ts.Type, "exported type "+ts.Name.Name, raw)
+		}
+	}
+}
+
+// checkValues reports exported variables and constants of a raw type.
+// Untyped constants are fine: they take the unit of where they are used.
+func checkValues(pass *analysis.Pass, cfg *config, used *directive.Used, gd *ast.GenDecl, vs *ast.ValueSpec) {
+	for _, id := range vs.Names {
+		obj := pass.TypesInfo.Defs[id]
+		if !id.IsExported() || obj == nil {
+			continue
+		}
+		if b, ok := obj.Type().(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+			continue
+		}
+		if raw := rawUnit(obj.Type(), cfg.ints); raw != "" && !used.Suppressed(pass, "units", gd.Doc, vs.Doc, vs.Comment) {
+			report(pass, id, "exported "+gd.Tok.String()+" "+id.Name, raw)
 		}
 	}
 }
@@ -148,7 +197,8 @@ func exportedRecv(fl *ast.FieldList) bool {
 }
 
 // rawUnit returns the name of the raw numeric type found in t (looking
-// through slices, arrays, pointers and maps), or "" if there is none.
+// through slices, arrays, pointers, maps, channels, function types and the
+// exported fields of unnamed structs), or "" if there is none.
 // Byte slices and arrays are data, not quantities, so they never count.
 func rawUnit(t types.Type, ints bool) string {
 	switch t := types.Unalias(t).(type) {
@@ -174,6 +224,25 @@ func rawUnit(t types.Type, ints bool) string {
 			return r
 		}
 		return rawUnit(t.Elem(), ints)
+	case *types.Chan:
+		return rawUnit(t.Elem(), ints)
+	case *types.Signature:
+		for _, vars := range []*types.Tuple{t.Params(), t.Results()} {
+			for v := range vars.Variables() {
+				if r := rawUnit(v.Type(), ints); r != "" {
+					return r
+				}
+			}
+		}
+	case *types.Struct:
+		for f := range t.Fields() {
+			if !f.Exported() {
+				continue
+			}
+			if r := rawUnit(f.Type(), ints); r != "" {
+				return r
+			}
+		}
 	}
 	return ""
 }

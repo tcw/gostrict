@@ -206,8 +206,8 @@ package route
 | Analyzer | Applies to | Reports |
 |---|---|---|
 | `argswap` | every package (not tests) | Adjacent parameters sharing a predeclared type: `Move(x, y, dist float64)`. Swapped arguments compile silently. Fix with defined types (`Meters`, `Degrees`) or a struct parameter. Methods named `Less`/`Swap` are skipped (`-argswap.ignore`). |
-| `units` | `//strict:units` | Raw `float32`/`float64` in exported signatures and exported struct fields, also inside slices, maps and pointers. `-units.ints` adds integer types, except byte slices and arrays (`[]byte`, `[32]byte`), which are data. |
-| `purity` | `//strict:pure` | Imports that do I/O or add nondeterminism or concurrency (`os`, `net`, `net/http`, `log`, `context`, `sync`, `math/rand`, ...); imports of non-standard packages not themselves marked pure; `time.Now`, `time.Sleep`, `fmt.Println` and friends; `go` statements; package-level variables other than error sentinels. |
+| `units` | `//strict:units` | Raw `float32`/`float64` in exported signatures (interface methods included), struct fields, composite and function types (`type Grid []float64`), variables and typed constants, also inside slices, maps and pointers. `-units.ints` adds integer types, except byte slices and arrays (`[]byte`, `[32]byte`), which are data. |
+| `purity` | `//strict:pure` | Imports that do I/O or add nondeterminism or concurrency (`os`, `net`, `net/http`, `log`, `context`, `sync`, `math/rand`, ...); imports of non-standard packages not themselves marked pure; `time.Now`, `fmt.Println`, `filepath.Glob`, `template.ParseFiles` and friends, called or used as values; `go` statements; package-level variables other than error sentinels. |
 | `contracts` | `//strict:contracts` | Exported functions with parameters whose body does not start with `contract.Require`; contract calls whose condition is constant `true` or whose message is empty or not a constant string. |
 | `directives` | every package, tests included | `//strict:` comments that have no effect: unknown directives (`//strict:puer`), unknown rules in `//strict:allow`, markers below the package clause or with text after them, `// strict:pure` (the space makes it an ordinary comment), and `//strict:allow` directives that suppress no finding. |
 
@@ -360,6 +360,9 @@ environment if you installed it with `go install`.
   has no dot. A module whose path has no dot (`module myapp`) has its own
   packages treated as standard library, so cross-package purity checks miss
   them; use a dotted module path.
+- `purity` knows impure standard library functions from a list. One that is
+  missing from it is not reported, nor is `parser.ParseFile` with a nil
+  source, which reads the file.
 - `purity` judges packages, not functions: a function in a pure package is
   pure, and a function elsewhere is not checked.
 - `contracts` checks that preconditions are stated, not that they are
