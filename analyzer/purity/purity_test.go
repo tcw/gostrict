@@ -9,7 +9,7 @@ import (
 )
 
 func TestPurity(t *testing.T) {
-	analysistest.Run(t, analysistest.TestData(), purity.Analyzer, "example.com/core", "example.com/shell", "example.com/mathx")
+	analysistest.Run(t, analysistest.TestData(), purity.Analyzer, "example.com/core", "example.com/shell", "example.com/mathx", "example.com/files")
 }
 
 // Listing a package in -allow must not drop the contract package.
