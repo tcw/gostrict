@@ -146,7 +146,10 @@ func (r *runner) defaultBranch(ctx context.Context) string {
 // diff returns the changes from base to the working tree under the root,
 // untracked files included.
 func (r *runner) diff(ctx context.Context, base string) ([]*fileDiff, error) {
-	out, stderr, code, err := run(ctx, r.root, "git", "diff", "--relative", "--no-renames", "--no-color", "--no-ext-diff", "-U0", base, "--")
+	// The prefixes and quotePath are set here so that the user's git
+	// configuration (diff.noprefix, diff.mnemonicPrefix) cannot change them.
+	out, stderr, code, err := run(ctx, r.root, "git", "-c", "core.quotePath=false", "diff", "--relative", "--no-renames", "--no-color",
+		"--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "-U0", base, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -157,14 +160,14 @@ func (r *runner) diff(ctx context.Context, base string) ([]*fileDiff, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, stderr, code, err = run(ctx, r.root, "git", "ls-files", "--others", "--exclude-standard")
+	out, stderr, code, err = run(ctx, r.root, "git", "ls-files", "-z", "--others", "--exclude-standard")
 	if err != nil {
 		return nil, err
 	}
 	if code != 0 {
 		return nil, fmt.Errorf("git ls-files: %s", tail(stderr, 3))
 	}
-	for _, p := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, p := range strings.Split(string(out), "\x00") {
 		if p == "" || (!strings.HasSuffix(p, ".go") && !lintConfigRE.MatchString(p) && path.Base(p) != "go.mod") {
 			continue
 		}
@@ -181,17 +184,39 @@ func (r *runner) diff(ctx context.Context, base string) ([]*fileDiff, error) {
 	return diffs, nil
 }
 
-var hunkRE = regexp.MustCompile(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+var hunkRE = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
-// parseDiff parses git diff output made with -U0 and --no-renames.
+// parseDiff parses git diff output made with -U0, --no-renames and the
+// prefixes a/ and b/. It counts the lines each hunk announces, because
+// inside a hunk a removed "-- x" reads "--- x", just like a file header.
 func parseDiff(out []byte) ([]*fileDiff, error) {
 	var diffs []*fileDiff
 	var cur *fileDiff
 	oldLine, newLine := 0, 0
+	oldLeft, newLeft := 0, 0 // lines of the current hunk still to come
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
 		l := sc.Text()
+		if cur != nil && (oldLeft > 0 || newLeft > 0) {
+			switch {
+			case strings.HasPrefix(l, "+"):
+				cur.added = append(cur.added, diffLine{newLine, l[1:]})
+				newLine++
+				newLeft--
+			case strings.HasPrefix(l, "-"):
+				cur.removed = append(cur.removed, diffLine{oldLine, l[1:]})
+				oldLine++
+				oldLeft--
+			case strings.HasPrefix(l, "\\"): // "\ No newline at end of file"
+			default: // context, which diff.interHunkContext adds despite -U0
+				oldLine++
+				newLine++
+				oldLeft--
+				newLeft--
+			}
+			continue
+		}
 		switch {
 		case strings.HasPrefix(l, "diff --git "):
 			cur = &fileDiff{}
@@ -202,13 +227,13 @@ func parseDiff(out []byte) ([]*fileDiff, error) {
 			if l == "--- /dev/null" {
 				cur.isNew = true
 			} else {
-				cur.path = strings.TrimPrefix(l, "--- a/")
+				cur.path = diffPath(l)
 			}
 		case strings.HasPrefix(l, "+++ "):
 			if l == "+++ /dev/null" {
 				cur.deleted = true
 			} else {
-				cur.path = strings.TrimPrefix(l, "+++ b/")
+				cur.path = diffPath(l)
 			}
 		case strings.HasPrefix(l, "@@"):
 			m := hunkRE.FindStringSubmatch(l)
@@ -216,21 +241,41 @@ func parseDiff(out []byte) ([]*fileDiff, error) {
 				return nil, fmt.Errorf("parse diff hunk %q", l)
 			}
 			oldLine, _ = strconv.Atoi(m[1])
-			newLine, _ = strconv.Atoi(m[2])
-		case strings.HasPrefix(l, "+"):
-			cur.added = append(cur.added, diffLine{newLine, l[1:]})
-			newLine++
-		case strings.HasPrefix(l, "-"):
-			cur.removed = append(cur.removed, diffLine{oldLine, l[1:]})
-			oldLine++
+			newLine, _ = strconv.Atoi(m[3])
+			oldLeft, newLeft = hunkLen(m[2]), hunkLen(m[4])
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read diff: %w", err)
 	}
-	// A file whose path git quotes (unusual characters) has no a/ or b/
-	// prefix to strip; drop entries without a path rather than guess.
+	// Entries without a path, such as mode changes and binary files, have
+	// no lines to look at.
 	return slices.DeleteFunc(diffs, func(d *fileDiff) bool { return d.path == "" }), nil
+}
+
+// hunkLen reads a line count from a hunk header, where none means one.
+func hunkLen(s string) int {
+	if s == "" {
+		return 1
+	}
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+// diffPath returns the path in a "--- a/path" or "+++ b/path" line. Git
+// ends the line with a tab when the path has a space, and quotes paths with
+// control characters, quotes or backslashes in C style, which Go can read.
+func diffPath(l string) string {
+	p := strings.TrimSuffix(l[len("--- "):], "\t")
+	if strings.HasPrefix(p, `"`) {
+		if u, err := strconv.Unquote(p); err == nil {
+			p = u
+		}
+	}
+	if len(p) < len("a/") {
+		return ""
+	}
+	return p[len("a/"):]
 }
 
 func isTestdata(p string) bool {
@@ -239,11 +284,10 @@ func isTestdata(p string) bool {
 
 var lintConfigRE = regexp.MustCompile(`(^|/)\.golangci\.(ya?ml|toml|json)$`)
 
-// suppressionPrefixes are the comments that hide findings: gostrict's,
-// golangci-lint's (NilAway's included) and staticcheck's.
-func suppressionPrefixes() []string {
-	return []string{"//nolint", "//strict:allow", "//lint:ignore", "//lint:file-ignore"}
-}
+// suppressionRE matches the comments that hide findings: gostrict's,
+// golangci-lint's (NilAway's included) and staticcheck's. golangci-lint
+// also honors nolint after spaces, as in "// nolint:errcheck".
+var suppressionRE = regexp.MustCompile(`^//(?:strict:allow|lint:ignore|lint:file-ignore|[/ ]*nolint(?:[ :]|$))`)
 
 func packageMarkers() []string {
 	return []string{"pure", "units", "contracts"}
@@ -314,8 +358,7 @@ func (r *runner) reviewFile(fd *fileDiff) []Diagnostic {
 					add("build-excluded", line, "%s", msg)
 				}
 			}
-			hides := slices.ContainsFunc(suppressionPrefixes(), func(p string) bool { return strings.HasPrefix(c.Text, p) })
-			if hides && isNew(c.Pos(), c.Text) {
+			if suppressionRE.MatchString(c.Text) && isNew(c.Pos(), c.Text) {
 				add("suppression", line, "adds a suppression; check that the finding it hides is wrong for this code and that the reason says why: %s", c.Text)
 			}
 		}

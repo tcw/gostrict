@@ -160,7 +160,7 @@ reports changes that make checks pass without fixing anything:
 
 | Rule | Reports |
 |---|---|
-| `suppression` | new `//nolint`, `//strict:allow`, `//lint:ignore` or `//lint:file-ignore` comments |
+| `suppression` | new `//nolint` (also written `// nolint`, which golangci-lint accepts), `//strict:allow`, `//lint:ignore` or `//lint:file-ignore` comments |
 | `test-removed` | `Test`, `Benchmark`, `Fuzz` and `Example` functions that are gone from their directory (moving one to another file is fine) |
 | `test-skip` | new `t.Skip`, `Skipf` or `SkipNow` calls in test files |
 | `assertion-removed` | functions in test files, helpers included, that make fewer calls that can fail a test (`t.Error`, `t.Errorf`, `t.Fatal`, `t.Fatalf`, `t.Fail`, `t.FailNow`, testify's `assert.*` and `require.*`) than they did |
@@ -213,7 +213,8 @@ package route
 
 `purity` works across packages: each pure package exports a fact, so a pure
 package importing an unmarked package from your module is reported.
-Third-party packages you trust to be pure go in `-purity.allow`.
+Third-party packages you trust to be pure go in `-purity.allow`; gostrict's
+own `contract` package is always allowed.
 
 ### Suppressing a finding
 
@@ -281,6 +282,12 @@ imports are added or removed as goimports would, then written atomically.
 A declaration inside a grouped `type ( ... )` or `var ( ... )` block is
 replaced in place and the group is kept.
 
+gosym refuses edits that would silently change something else: deleting a
+constant that later ones in the block count from (`iota`) or repeat, deleting
+or replacing one name of `var a, b = 1, 2` without the other (`replace
+-rename` drops it on purpose), and names declared more than once in a file,
+such as `init`.
+
 ```sh
 $ gosym replace core Move <<'EOF'
 // Move shifts a point by a planar offset.
@@ -328,7 +335,7 @@ so the main rules hold whether or not the model remembers them:
 |---|---|---|
 | `PreToolUse` on `Write` | `no-go-rewrite.sh` | Refuses to overwrite an existing `.go` file and points to `gosym` or a targeted `Edit` |
 | `PostToolUse` on edits | `check-after-edit.sh` | After an edit to a `.go` file or `go.mod`, or a `gosym replace`/`add`/`delete`, runs `strictcheck -steps compile,analyze,format` and hands the findings back |
-| `Stop` | `check-before-stop.sh` | Runs every step before Claude finishes and sends it back to work while `ok` is false. A passing state is remembered in `.git/strictcheck-ok`, so a turn that did not change Go code does not rerun the tests |
+| `Stop` | `check-before-stop.sh` | Runs every step before Claude finishes and sends it back to work while `ok` is false. If only advisory findings remain, it sends Claude back once to list them in its summary. A passing state is remembered in `.git/strictcheck-ok`, so a turn that changed no files does not rerun the tests |
 
 To stop a loop, the `Stop` hook lets Claude finish the second time it
 tries; the unresolved report stays in the transcript. The hooks need `jq`.

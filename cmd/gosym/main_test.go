@@ -162,3 +162,23 @@ func TestErrorsAndUsage(t *testing.T) {
 		t.Error("a failed replace changed the file")
 	}
 }
+
+func TestSharedAndRepeatedNames(t *testing.T) {
+	dir := setup(t)
+	file := filepath.Join(dir, "vars.go")
+	if err := os.WriteFile(file, []byte("package geo\n\nvar x, y = 1, 2\n\nfunc init() {}\n\nfunc init() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, code := gosym(t, "", "delete", dir, "init"); code != 1 || !strings.Contains(errOut, "declared more than once") {
+		t.Errorf("delete init: code %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := gosym(t, "var x = 5", "replace", dir, "x"); code != 1 || !strings.Contains(errOut, "together with y") {
+		t.Errorf("replace x: code %d, stderr %q", code, errOut)
+	}
+	if _, errOut, code := gosym(t, "var y = 2", "replace", "-rename", dir, "x"); code != 0 {
+		t.Errorf("dropping x with -rename: %s", errOut)
+	}
+	if got := read(t, file); !strings.Contains(got, "var y = 2\n") || strings.Contains(got, "x") {
+		t.Errorf("vars.go after dropping x:\n%s", got)
+	}
+}

@@ -44,19 +44,22 @@ Test files are not checked. Suppress a single finding with
 //nolint:gochecknoglobals // analysis.Analyzer values are package-level by convention; drivers compare them by pointer.
 var Analyzer = newAnalyzer()
 
+// contractPkg is always allowed: contracts panic, but do no I/O.
+const contractPkg = "github.com/tcw/gostrict/contract"
+
 type config struct {
 	allow string // comma-separated import path prefixes treated as pure
 }
 
 func newAnalyzer() *analysis.Analyzer {
-	cfg := &config{allow: "github.com/tcw/gostrict/contract"}
+	cfg := &config{}
 	a := &analysis.Analyzer{
 		Name:       "purity",
 		Doc:        doc,
 		FactTypes:  []analysis.Fact{new(isPure)},
 		ResultType: reflect.TypeFor[*directive.Used](),
 	}
-	a.Flags.StringVar(&cfg.allow, "allow", cfg.allow, "comma-separated import path prefixes to treat as pure (e.g. third-party geometry libraries)")
+	a.Flags.StringVar(&cfg.allow, "allow", cfg.allow, "comma-separated import path prefixes to treat as pure, besides gostrict's contract package (e.g. third-party geometry libraries)")
 	a.Run = func(pass *analysis.Pass) (any, error) { return run(pass, cfg) }
 	return a
 }
@@ -132,7 +135,7 @@ func run(pass *analysis.Pass, cfg *config) (any, error) {
 		return used, nil
 	}
 	pass.ExportPackageFact(new(isPure))
-	c := &checker{pass: pass, used: used, calls: forbiddenCalls()}
+	c := &checker{pass: pass, used: used, allow: []string{contractPkg}, calls: forbiddenCalls()}
 	for _, p := range strings.Split(cfg.allow, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			c.allow = append(c.allow, p)
@@ -266,7 +269,9 @@ func (c *checker) call(call *ast.CallExpr, report func(ast.Node, string, ...any)
 			report(call, "calls %s, which writes to stderr; return values instead", obj.Name())
 		}
 	case *types.Func:
-		if obj.Pkg() == nil {
+		// Methods can share a forbidden function's name: time.Time.After
+		// compares two times, time.After starts a timer.
+		if obj.Pkg() == nil || obj.Signature().Recv() != nil {
 			return
 		}
 		if why, ok := c.calls[obj.Pkg().Path()][obj.Name()]; ok {

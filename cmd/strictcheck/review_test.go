@@ -292,3 +292,95 @@ func TestCoverage(t *testing.T) {
 		t.Errorf("coverage without test: step = %+v, want skipped", r.Steps[1])
 	}
 }
+
+// suppressionsIn commits base, applies change and returns the files and
+// lines where review reports a new suppression.
+func suppressionsIn(t *testing.T, config [][2]string, base, change map[string]string) []string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	for _, kv := range config {
+		git(t, dir, "config", kv[0], kv[1])
+	}
+	writeFiles(t, dir, map[string]string{"go.mod": "module example.com/s\n\ngo 1.27.3\n"})
+	writeFiles(t, dir, base)
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "base")
+	writeFiles(t, dir, change)
+	r, code := runReview(t, dir)
+	if code != 0 {
+		t.Fatalf("code = %d, report %+v", code, r)
+	}
+	var got []string
+	for _, d := range r.Diagnostics {
+		if d.Rule == "suppression" {
+			got = append(got, fmt.Sprintf("%s:%d", d.File, d.Line))
+		}
+	}
+	slices.Sort(got)
+	return got
+}
+
+func TestReviewLinesLikeFileHeaders(t *testing.T) {
+	got := suppressionsIn(t, nil,
+		map[string]string{"q.go": "package s\n\nconst q = `\n-- old\n+ x\nselect 1`\n\nfunc f() {}\n"},
+		map[string]string{"q.go": "package s\n\nconst q = `\n++ new\nselect 1`\n\nfunc f() {} //nolint:unused // x\n"})
+	if want := []string{"q.go:7"}; !slices.Equal(got, want) {
+		t.Errorf("suppressions = %q, want %q", got, want)
+	}
+}
+
+func TestReviewIgnoresGitConfig(t *testing.T) {
+	const before, after = "package s\n\nfunc f() {}\n", "package s\n\nfunc f() {} //nolint:unused // x\n"
+	for _, key := range []string{"diff.noprefix", "diff.mnemonicPrefix"} {
+		t.Run(key, func(t *testing.T) {
+			got := suppressionsIn(t, [][2]string{{key, "true"}}, map[string]string{"a.go": before}, map[string]string{"a.go": after})
+			if want := []string{"a.go:3"}; !slices.Equal(got, want) {
+				t.Errorf("suppressions = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestReviewUnusualFileNames(t *testing.T) {
+	const after = "package s\n\nfunc _() {} //nolint:unused // x\n"
+	got := suppressionsIn(t, nil,
+		map[string]string{"bør.go": "package s\n", "a b.go": "package s\n"},
+		map[string]string{"bør.go": after, "a b.go": after, "ny_æ.go": after})
+	if want := []string{"a b.go:3", "bør.go:3", "ny_æ.go:3"}; !slices.Equal(got, want) {
+		t.Errorf("suppressions = %q, want %q", got, want)
+	}
+}
+
+func TestDiffPath(t *testing.T) {
+	for in, want := range map[string]string{
+		"--- a/x.go":               "x.go",
+		"+++ b/a b.go\t":           "a b.go",
+		`+++ "b/q\"\303\270\t.go"`: "q\"ø\t.go",
+	} {
+		if got := diffPath(in); got != want {
+			t.Errorf("diffPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSuppressionRE(t *testing.T) {
+	for comment, want := range map[string]bool{
+		"//nolint":                     true,
+		"//nolint:errcheck // why":     true,
+		"// nolint:errcheck":           true,
+		"//  nolint":                   true,
+		"//strict:allow argswap order": true,
+		"//lint:ignore SA1000 why":     true,
+		"//lint:file-ignore U1000 why": true,
+		"//nolintlint is a linter":     false,
+		"// uses nolint somewhere":     false,
+	} {
+		if got := suppressionRE.MatchString(comment); got != want {
+			t.Errorf("suppressionRE matches %q = %v, want %v", comment, got, want)
+		}
+	}
+}

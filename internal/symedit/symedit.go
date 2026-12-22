@@ -17,6 +17,8 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -31,12 +33,19 @@ type Decl struct {
 	EndLine Line   `json:"end_line"`
 	Grouped bool   `json:"grouped,omitempty"` // declared inside a parenthesized type/var/const block
 
-	start, end int    // byte range, doc comment included
-	tok        string // type, var or const for GenDecl entries
+	start, end int      // byte range, doc comment included
+	tok        string   // type, var or const for GenDecl entries
+	names      []string // every name the spec declares (var a, b = 1, 2), blanks left out
+	gen        *ast.GenDecl
+	spec       int // index of the spec in gen
 }
 
 // ErrNotFound is returned when no declaration has the requested name.
 var ErrNotFound = errors.New("declaration not found")
+
+// ErrAmbiguous is returned when a name is declared more than once in the
+// file, as init functions can be.
+var ErrAmbiguous = errors.New("declared more than once")
 
 // NormalizeName turns "(*T).M", "T[K].M" and "*T.M" into "T.M".
 func NormalizeName(name string) string {
@@ -95,7 +104,7 @@ func collect(fset *token.FileSet, f *ast.File) []Decl {
 			}
 			tok := d.Tok.String()
 			grouped := d.Lparen.IsValid()
-			for _, spec := range d.Specs {
+			for i, spec := range d.Specs {
 				names, specDoc, comment := specInfo(spec)
 				start, end := docStart(d.Doc, d.Pos()), d.End()
 				if grouped {
@@ -104,11 +113,9 @@ func collect(fset *token.FileSet, f *ast.File) []Decl {
 				if comment != nil && comment.End() > end {
 					end = comment.End()
 				}
+				names = slices.DeleteFunc(names, func(n string) bool { return n == "_" })
 				for _, n := range names {
-					if n == "_" {
-						continue
-					}
-					add(Decl{Kind: tok, Name: n, Grouped: grouped, tok: tok}, start, end)
+					add(Decl{Kind: tok, Name: n, Grouped: grouped, tok: tok, names: names, gen: d, spec: i}, start, end)
 				}
 			}
 		}
@@ -156,19 +163,42 @@ func recvName(e ast.Expr) string {
 	}
 }
 
-// Find returns the declaration called name.
+// Find returns the declaration called name. It fails with ErrAmbiguous if
+// there are several, rather than pick one.
 func Find(src []byte, name string) (Decl, error) {
 	decls, err := List(src)
 	if err != nil {
 		return Decl{}, err
 	}
 	name = NormalizeName(name)
+	var found []Decl
+	var lines []string
 	for _, d := range decls {
 		if d.Name == name {
-			return d, nil
+			found = append(found, d)
+			lines = append(lines, strconv.Itoa(int(d.Line)))
 		}
 	}
-	return Decl{}, fmt.Errorf("%w: %s", ErrNotFound, name)
+	switch len(found) {
+	case 0:
+		return Decl{}, fmt.Errorf("%w: %s", ErrNotFound, name)
+	case 1:
+		return found[0], nil
+	}
+	return Decl{}, fmt.Errorf("%s is %w (lines %s); edit the file directly", name, ErrAmbiguous, strings.Join(lines, ", "))
+}
+
+// SpecNames returns every name declared together with name: a and b for
+// either name of "var a, b = 1, 2", and just the name itself otherwise.
+func SpecNames(src []byte, name string) ([]string, error) {
+	d, err := Find(src, name)
+	if err != nil {
+		return nil, err
+	}
+	if len(d.names) == 0 {
+		return []string{d.Name}, nil
+	}
+	return d.names, nil
 }
 
 // Show returns the source of the declaration called name, doc comment
@@ -222,8 +252,10 @@ func parseSnippet(snippet []byte) ([]byte, *token.FileSet, *ast.File, error) {
 
 // Replace swaps the declaration called name for snippet, which must
 // declare exactly one top-level declaration that defines name (or any name,
-// if rename is true). A declaration inside a grouped type/var/const block is
-// replaced in place, keeping the group.
+// if rename is true). When the target spec declares several names
+// (var a, b = 1, 2), the snippet must define them all, unless rename is true.
+// A declaration inside a grouped type/var/const block is replaced in place,
+// keeping the group.
 func Replace(src []byte, name string, snippet []byte, rename bool) ([]byte, error) {
 	target, err := Find(src, name)
 	if err != nil {
@@ -239,6 +271,16 @@ func Replace(src []byte, name string, snippet []byte, rename bool) ([]byte, erro
 	newDecls := collect(sfset, sf)
 	if !rename && !defines(newDecls, target.Name) {
 		return nil, fmt.Errorf("replacement does not define %s (pass -rename to allow a new name)", target.Name)
+	}
+	if !rename {
+		for _, n := range target.names {
+			if !defines(newDecls, n) {
+				return nil, fmt.Errorf("%s is declared together with %s, which the replacement would remove; define both, or pass -rename to drop it", target.Name, n)
+			}
+		}
+	}
+	if err := checkInherited(target, sf.Decls[0]); err != nil {
+		return nil, err
 	}
 	var text []byte
 	if target.Grouped {
@@ -308,11 +350,74 @@ func specText(ssrc []byte, fset *token.FileSet, f *ast.File, tok string) ([]byte
 	return buf.Bytes(), nil
 }
 
-// Delete removes the declaration called name. For a name that shares a
-// spec with others (var a, b = 1, 2) the whole spec is removed.
+// inheritsFrom returns the index of the spec whose expression const spec i
+// of gd uses: i itself, or an earlier one when i has no value of its own.
+func inheritsFrom(gd *ast.GenDecl, i int) int {
+	for ; i > 0; i-- {
+		if vs, ok := gd.Specs[i].(*ast.ValueSpec); ok && len(vs.Values) > 0 {
+			break
+		}
+	}
+	return i
+}
+
+func usesIota(spec ast.Spec) bool {
+	found := false
+	ast.Inspect(spec, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == "iota" {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// checkInherited refuses to give a value to a constant that has none of its
+// own when the next one has none either: that one would silently take the
+// new value.
+func checkInherited(target Decl, repl ast.Decl) error {
+	if target.tok != "const" || inheritsFrom(target.gen, target.spec) == target.spec {
+		return nil
+	}
+	next := target.spec + 1
+	if next >= len(target.gen.Specs) || inheritsFrom(target.gen, next) == next {
+		return nil
+	}
+	if gd, ok := repl.(*ast.GenDecl); ok && len(gd.Specs) == 1 {
+		if vs, ok := gd.Specs[0].(*ast.ValueSpec); ok && len(vs.Values) == 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("the constants after %s repeat the expression above it, so giving %s a value would change theirs; edit the const block directly", target.Name, target.Name)
+}
+
+// checkConstDelete refuses to delete a constant when that would change the
+// value of a later one in the block, through iota or an omitted expression.
+func checkConstDelete(target Decl) error {
+	if target.tok != "const" {
+		return nil
+	}
+	for i := target.spec + 1; i < len(target.gen.Specs); i++ {
+		from := inheritsFrom(target.gen, i)
+		if from == target.spec || usesIota(target.gen.Specs[from]) {
+			return fmt.Errorf("deleting %s would change the constants after it, which use iota or repeat its expression; edit the const block directly (renaming %s to _ keeps the other values)", target.Name, target.Name)
+		}
+	}
+	return nil
+}
+
+// Delete removes the declaration called name. It refuses when that would
+// also remove another name (var a, b = 1, 2) or change the value of a later
+// constant in the same block.
 func Delete(src []byte, name string) ([]byte, error) {
 	d, err := Find(src, name)
 	if err != nil {
+		return nil, err
+	}
+	if len(d.names) > 1 {
+		return nil, fmt.Errorf("%s is declared together with other names (%s); use replace -rename with a declaration of the ones to keep", d.Name, strings.Join(d.names, ", "))
+	}
+	if err := checkConstDelete(d); err != nil {
 		return nil, err
 	}
 	return splice(src, d.start, d.end, nil)

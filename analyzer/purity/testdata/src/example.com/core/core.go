@@ -44,6 +44,10 @@ func Plan(s string) (string, error) {
 	return strings.ToUpper(s), nil
 }
 
+func Later(a, b time.Time) bool { return a.After(b) } // the method, not time.After: fine
+
+func Timer(d time.Duration) { <-time.After(d) } // want `Timer calls time.After, which depends on wall-clock time`
+
 func Window(d time.Duration) time.Duration { return d * 2 } // time types are fine
 
 // Debug prints for local debugging.
