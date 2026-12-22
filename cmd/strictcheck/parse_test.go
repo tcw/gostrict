@@ -135,3 +135,21 @@ func TestFinalize(t *testing.T) {
 		t.Errorf("step = %+v, want fail with 3 findings", r.Steps[0])
 	}
 }
+
+func TestFailedBuildOutput(t *testing.T) {
+	events := `{"ImportPath":"m/p [m/p.test]","Action":"build-output","Output":"# m/p\\n"}
+{"ImportPath":"m/p [m/p.test]","Action":"build-output","Output":"p/a_test.go:5:40: fmt.Printf format %d has arg of wrong type\\n"}
+{"ImportPath":"m/p [m/p.test]","Action":"build-fail"}
+{"Action":"output","Package":"m/p","Output":"FAIL\\tm/p [build failed]\\n"}
+{"Action":"fail","Package":"m/p","FailedBuild":"m/p [m/p.test]"}
+`
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"p/a_test.go": "package p\n"})
+	diags, err := parseTestEvents(strings.NewReader(events), nil, rootDir(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diags) != 1 || diags[0].File != "p/a_test.go" || diags[0].Line != 5 || !strings.Contains(diags[0].Message, "wrong type") || strings.Contains(diags[0].Message, "# m/p") {
+		t.Errorf("diagnostics = %+v, want one at p/a_test.go:5 with the vet message", diags)
+	}
+}

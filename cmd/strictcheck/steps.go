@@ -227,6 +227,8 @@ func (r *runner) cgoEnabled(ctx context.Context) bool {
 func run(ctx context.Context, dir rootDir, name string, args ...string) ([]byte, []byte, int, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = string(dir)
+	killTree(cmd)
+	cmd.WaitDelay = 5 * time.Second // in case a process that got away holds the output open
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
