@@ -384,3 +384,46 @@ func TestSuppressionRE(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewCheckSetup(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	writeFiles(t, dir, map[string]string{
+		"go.mod":                   "module example.com/s\n\ngo 1.27.3\n",
+		"s.go":                     "package s\n",
+		".claude/settings.json":    "{\"hooks\": {}}\n",
+		".claude/hooks/stop.sh":    "exit 2\n",
+		".claude/notes.md":         "a\n",
+		".github/workflows/ci.yml": "on: push\n",
+	})
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "base")
+	writeFiles(t, dir, map[string]string{
+		".claude/settings.json":      "{}\n",
+		".claude/hooks/stop.sh":      "", // removed
+		".claude/notes.md":           "b\n",
+		".github/workflows/ci.yml":   "on: workflow_dispatch\n",
+		".github/workflows/more.yml": "on: push\n", // untracked
+	})
+	r, code := runReview(t, dir)
+	if code != 0 {
+		t.Errorf("code = %d; the findings are advisory", code)
+	}
+	var got []string
+	for _, d := range r.Diagnostics {
+		got = append(got, fmt.Sprintf("%s %s %s", d.Rule, d.File, strings.Fields(d.Message)[0]))
+	}
+	want := []string{
+		"check-setup .claude/hooks/stop.sh removes",
+		"check-setup .claude/settings.json changes",
+		"check-setup .github/workflows/ci.yml changes",
+		"check-setup .github/workflows/more.yml adds",
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("findings:\n got %q\nwant %q", got, want)
+	}
+}

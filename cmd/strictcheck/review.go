@@ -28,8 +28,8 @@ import (
 // default branch and reports changes a person should look at because they
 // can make a check pass without fixing anything: new suppressions, removed
 // or skipped tests, tests that assert less, removed //strict: markers, build
-// constraints that hide files, hand edits to generated files, lint
-// configuration changes and new dependencies.
+// constraints that hide files, hand edits to generated files, changes to
+// lint configuration, hooks or CI, and new dependencies.
 
 // errSkip marks a step that could not apply, such as review outside a git
 // repository. It is reported as skipped, not as an error.
@@ -168,7 +168,7 @@ func (r *runner) diff(ctx context.Context, base string) ([]*fileDiff, error) {
 		return nil, fmt.Errorf("git ls-files: %s", tail(stderr, 3))
 	}
 	for _, p := range strings.Split(string(out), "\x00") {
-		if p == "" || (!strings.HasSuffix(p, ".go") && !lintConfigRE.MatchString(p) && path.Base(p) != "go.mod") {
+		if p == "" || (!strings.HasSuffix(p, ".go") && !lintConfigRE.MatchString(p) && !checkSetupRE.MatchString(p) && path.Base(p) != "go.mod") {
 			continue
 		}
 		fd := &fileDiff{path: p, isNew: true}
@@ -284,6 +284,10 @@ func isTestdata(p string) bool {
 
 var lintConfigRE = regexp.MustCompile(`(^|/)\.golangci\.(ya?ml|toml|json)$`)
 
+// checkSetupRE matches the files that decide which checks run: Claude Code
+// settings and hooks, and CI configuration.
+var checkSetupRE = regexp.MustCompile(`(^|/)(\.claude/(settings(\.local)?\.json|hooks/.+)|\.github/(workflows|actions)/.+|\.circleci/.+|\.gitlab-ci\.yml)$`)
+
 // suppressionRE matches the comments that hide findings: gostrict's,
 // golangci-lint's (NilAway's included) and staticcheck's. golangci-lint
 // also honors nolint after spaces, as in "// nolint:errcheck".
@@ -305,6 +309,16 @@ func (r *runner) reviewFile(fd *fileDiff) []Diagnostic {
 		}
 		add("lint-config", 0, "%s a golangci-lint configuration; check that no linter or setting was turned off", verb)
 		return diags
+	}
+	if checkSetupRE.MatchString(fd.path) {
+		verb := "changes"
+		switch {
+		case fd.isNew:
+			verb = "adds"
+		case fd.deleted:
+			verb = "removes"
+		}
+		add("check-setup", 0, "%s a file that decides which checks run (Claude Code hooks or CI); check that no check was turned off or weakened", verb)
 	}
 	if !strings.HasSuffix(fd.path, ".go") {
 		return diags
